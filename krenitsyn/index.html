@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#101922"><link rel="icon" href="data:,">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+<title>Закрытый просмотр</title>
+<style>
+*{box-sizing:border-box}body{margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;background:radial-gradient(ellipse at 70% 12%,#243643 0%,#101922 55%,#090f15);color:#fffaf0;font:15px/1.5 system-ui,sans-serif}
+main{width:min(88vw,400px);padding:42px 12px}svg{color:#e6c497;margin:0 0 38px}h1{font:400 clamp(32px,7vw,41px)/1.1 Georgia,serif;letter-spacing:-.03em;margin:0 0 12px}p{margin:0 0 32px;color:#c6d0d5;font-size:14px}label{font-size:13px;font-weight:550;display:block;margin-bottom:8px}button,input{font:inherit;width:100%;border-radius:4px;padding:14px 16px}
+input{font-size:17px;border:1px solid #71818b;color:white;background:#09111a77}button{margin-top:16px;background:#edd1a8;color:#121d24;border:none;cursor:pointer;font-weight:600}button:hover{background:#ffe5bd}button:disabled{opacity:.7}input:focus-visible,button:focus-visible{outline:2px solid #ffe6bf;outline-offset:3px}#unlock-error{color:#ffb7a3;font-size:14px;margin:12px 0 0}#unlock-error:empty{display:none}
+</style></head>
+<body><main><svg width="66" height="31" viewBox="0 0 66 31" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true"><path d="M1 30 21 9l8 9M12 30 37 2l26 28M23 30 42 9M33 30l14-15M43 30 52 21"/></svg>
+<h1>Закрытый просмотр</h1><p>Введите пароль, который вы получили вместе со ссылкой.</p>
+<form id="unlock" method="post"><label for="password">Пароль</label><input id="password" type="password" autocomplete="current-password" required autocapitalize="off" spellcheck="false"><button type="submit">Открыть стенд</button><div id="unlock-error" role="alert"></div></form><noscript>Для просмотра включите JavaScript.</noscript>
+</main><script>
+const config={"base":"/review-82bd8f47e9714ae0/","version":"317f8a1c1e11c8055d40","salt":"qoAZzMQDIgaj68wKxpeVaXe6D6o=","rounds":600000,"check":"j71C0vtI55cxqScfpW21uWNAeQ2Fc5MnjDI8X8MD78d9vSs7bs4TrbTx7gI="};
+const form=document.querySelector('#unlock'),password=document.querySelector('#password'),error=document.querySelector('#unlock-error'),button=form.querySelector('button');
+const bytes=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0));
+const encode=s=>new TextEncoder().encode(s);
+form.onsubmit=async e=>{
+  e.preventDefault();if(button.disabled)return;
+  button.disabled=true;button.textContent='Проверяем…';error.textContent='';
+  try{
+    if(!crypto.subtle||!navigator.serviceWorker||!window.DecompressionStream)throw Error('Для просмотра откройте ссылку в актуальном Chrome, Edge, Safari или Firefox.');
+    const material=await crypto.subtle.importKey('raw',encode(password.value.trim()),'PBKDF2',false,['deriveKey']);
+    const key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:bytes(config.salt),iterations:config.rounds},material,{name:'AES-GCM',length:256},false,['decrypt']);
+    const check=bytes(config.check);
+    try{await crypto.subtle.decrypt({name:'AES-GCM',iv:check.slice(0,12),additionalData:encode('unlock')},key,check.slice(12))}
+    catch{password.select();throw Error('Неверный пароль. Проверьте раскладку и попробуйте ещё раз.')}
+    password.value='';button.textContent='Открываем…';
+    const sw=navigator.serviceWorker;
+    const reg=await sw.register(config.base+'preview-sw.js',{scope:config.base,updateViaCache:'none'});
+    const worker=reg.installing||reg.waiting||reg.active;
+    if(worker.state!=='activated') await new Promise((ok,fail)=>{
+      const timer=setTimeout(()=>fail(Error('Нет ответа от браузера. Обновите страницу.')),20000);
+      worker.addEventListener('statechange',()=>{if(worker.state==='activated'){clearTimeout(timer);ok()}});
+    });
+    const answer=await new Promise((ok,fail)=>{
+      const channel=new MessageChannel(),timer=setTimeout(()=>fail(Error('Истекло время ожидания. Обновите страницу.')),12000);
+      channel.port1.onmessage=e=>{clearTimeout(timer);ok(e.data)};
+      worker.postMessage({type:'unlock',key},[channel.port2]);
+    });
+    if(!answer.ok)throw Error('Версия обновилась. Перезагрузите страницу.');
+    location.reload();
+  }catch(e){error.textContent=e.name==='Error'?e.message:'Не удалось открыть стенд. Проверьте сеть и разрешите данные сайтов.';button.disabled=false;button.textContent='Открыть стенд'}
+};
+</script></body></html>
