@@ -14,7 +14,7 @@ input{font-size:17px;border:1px solid #71818b;color:white;background:#09111a77}b
 <h1>Закрытый просмотр</h1><p>Введите пароль, который вы получили вместе со ссылкой.</p>
 <form id="unlock" method="post"><label for="password">Пароль</label><input id="password" type="password" autocomplete="current-password" required autocapitalize="off" spellcheck="false"><button type="submit">Открыть стенд</button><div id="unlock-error" role="alert"></div></form><noscript>Для просмотра включите JavaScript.</noscript>
 </main><script>
-const config={"base":"/review-82bd8f47e9714ae0/","version":"317f8a1c1e11c8055d40","salt":"qoAZzMQDIgaj68wKxpeVaXe6D6o=","rounds":600000,"check":"j71C0vtI55cxqScfpW21uWNAeQ2Fc5MnjDI8X8MD78d9vSs7bs4TrbTx7gI="};
+const config={"base":"/review-82bd8f47e9714ae0/","version":"a78117b61683d63e2e0f","salt":"iXU3lP7OlMuiZZNviBsB3BUNW/s=","rounds":600000,"check":"pRl7ZxlzD/Opawft2EfDimN5dGiKJ8oW2avEIeXUbn/lsojUFiPm5i9NRu4="};
 const form=document.querySelector('#unlock'),password=document.querySelector('#password'),error=document.querySelector('#unlock-error'),button=form.querySelector('button');
 const bytes=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0));
 const encode=s=>new TextEncoder().encode(s);
