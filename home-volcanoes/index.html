@@ -3,7 +3,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow"><meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#101922"><link rel="icon" href="data:,">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob:; img-src blob: data:; font-src blob: data:; connect-src 'self' blob:; worker-src 'self'; form-action 'none'; base-uri 'none'">
 <title>Закрытый просмотр</title>
 <style>
 *{box-sizing:border-box}body{margin:0;min-height:100vh;min-height:100svh;display:grid;place-items:center;background:radial-gradient(ellipse at 70% 12%,#243643 0%,#101922 55%,#090f15);color:#fffaf0;font:15px/1.5 system-ui,sans-serif}
@@ -14,35 +14,219 @@ input{font-size:17px;border:1px solid #71818b;color:white;background:#09111a77}b
 <h1>Закрытый просмотр</h1><p>Введите пароль, который вы получили вместе со ссылкой.</p>
 <form id="unlock" method="post"><label for="password">Пароль</label><input id="password" type="password" autocomplete="current-password" required autocapitalize="off" spellcheck="false"><button type="submit">Открыть стенд</button><div id="unlock-error" role="alert"></div></form><noscript>Для просмотра включите JavaScript.</noscript>
 </main><script>
-const config={"base":"/review-82bd8f47e9714ae0/","version":"247b39620e092081fbc0","salt":"T1j6RgofSGopt3ozq5MfFY/VcCk=","rounds":600000,"check":"CWYoufBWastgGMLo7uHgBEZuVepMCKJuJq4r4n/HR7VR/LAoedmrFSdrgF8="};
+async function openPortable(config,key){
+  // The key stays in this tab. The only cacheable network responses are
+  // ciphertext. Never pass the key or plaintext to another browsing context.
+  const nativeFetch=window.fetch.bind(window);
+  const root=new URL(config.base,location.origin);
+  const pages=new Set(config.pages),files=new Set(config.files);
+  const urls=new Map(),assets=new Map(),scripts=new Map();
+  const expires=Date.now()+4*3600*1000;
+  const mime={html:'text/html; charset=utf-8',js:'application/javascript',css:'text/css',
+    glb:'model/gltf-binary',svg:'image/svg+xml',avif:'image/avif',webp:'image/webp',
+    png:'image/png',woff:'font/woff',woff2:'font/woff2',json:'application/json',txt:'text/plain'};
+  const type=name=>mime[name.split('.').pop()]||'application/octet-stream';
+  const identify=u=>{
+    if(u.origin!==root.origin||!u.pathname.startsWith(root.pathname))return;
+    const name=u.pathname.slice(root.pathname.length);
+    return !name||name.endsWith('/')?name+'index.html':name;
+  };
+  const dispose=()=>{
+    key=null;
+    for(const url of urls.values())URL.revokeObjectURL(url);
+    urls.clear();assets.clear();scripts.clear();
+  };
+  const assertActive=()=>{
+    if(!key||Date.now()>=expires)throw Error('Сеанс завершён. Откройте просмотр снова.');
+  };
+  const objectURL=(name,data)=>{
+    assertActive();
+    const url=URL.createObjectURL(new Blob([data],{type:type(name)}));
+    urls.set(name,url);
+    return url;
+  };
+  const read=async(name,signal)=>{
+    assertActive();
+    const page=pages.has(name);
+    if(!page&&!files.has(name))throw Error('Файл не найден в сборке.');
+    const src=new URL(page?name+'.bin':name,root);
+    src.searchParams.set('preview-raw',config.version);
+    const response=await nativeFetch(src,{signal,credentials:'omit',redirect:'error'});
+    if(!response.ok)throw Error('Не удалось загрузить стенд. Обновите страницу.');
+    const data=new Uint8Array(await response.arrayBuffer());
+    const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.subarray(0,12),
+      additionalData:new TextEncoder().encode(name)},key,data.subarray(12));
+    const stream=new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const bytes=await new Response(stream).arrayBuffer();
+    assertActive();
+    return bytes;
+  };
+  const text=async(name,signal)=>new TextDecoder().decode(await read(name,signal));
+  const media=name=>{
+    if(!assets.has(name)){
+      const job=read(name).then(b=>objectURL(name,b)).catch(e=>{assets.delete(name);throw e});
+      assets.set(name,job);
+    }
+    return assets.get(name);
+  };
+  // Resolve the Vite module graph without a network module loader. Static
+  // imports reuse a single blob per chunk. Dynamic imports resolve later,
+  // since VolcanoStage imports the entry chunk which calls import() on it.
+  const modules=Object.create(null);
+  function compile(name){
+    if(modules[name])return modules[name];
+    const source=scripts.get(name);
+    if(!source)throw Error('Не удалось загрузить модуль стенда.');
+    const code=source.replace(/(\bimport\s*\(\s*|\b(?:from|import)\s*)(["'`])((?:\.{1,2}\/|\/)[\w./-]+\.js)\2/g,
+      (match,prefix,quote,path)=>{
+        const dep=identify(new URL(path,new URL(name,root)));
+        return prefix+(prefix.includes('(')
+          ?'window.__previewModules['+JSON.stringify(dep)+']'
+          :JSON.stringify(compile(dep)));
+      });
+    return modules[name]=objectURL(name,code);
+  }
+  async function styles(name){
+    // The preview needs Cyrillic and Latin. Use WOFF2 on the same
+    // browsers that support Web Crypto and streaming gzip.
+    const css=(await text(name))
+      .replace(/@font-face\s*\{[^}]*-(?:greek|vietnamese|cyrillic-ext|latin-ext)-[^}]*\}/gi,'')
+      .replace(/,\s*url\([^)]*\.woff["']?\)\s*format\(["']woff["']\)/gi,'');
+    const pattern=/url\(\s*["']?([^)"'\s]+)["']?\s*\)/g;
+    const refs=new Map();
+    for(const [,path] of css.matchAll(pattern)){
+      const dep=identify(new URL(path,new URL(name,root)));
+      if(files.has(dep))refs.set(path,dep);
+    }
+    await Promise.all([...refs.values()].map(media));
+    objectURL(name,css.replace(pattern,(match,path)=>refs.has(path)?'url("'+urls.get(refs.get(path))+'")':match));
+  }
+  // Rewrite only resource attributes. Keep anchors and the browser's real
+  // URLs intact for Astro's click handling, popstate and history entries.
+  async function markup(name,signal){
+    // Unlike the browser preload scanner, the decryptor sees all
+    // <picture> sources. Share one compatible WebP per route and profile.
+    const mobile=navigator.connection?.saveData||matchMedia('(max-width: 767.98px), (prefers-reduced-data: reduce)').matches;
+    const html=(await text(name,signal)).replace(/<source\b[^>]*\bhero-(?:mobile|desktop)\.(?:avif|webp)"[^>]*>/gi,
+      tag=>tag.replace('image/avif','image/webp').replace(/hero-(?:mobile|desktop)\.(?:avif|webp)/,'hero-'+(mobile?'mobile':'desktop')+'.webp'));
+    const attr=/\b(src|srcset|href|poster)="(\/[^"]+)"/g;
+    const refs=new Set();
+    for(const [,kind,path] of html.matchAll(attr)){
+      const dep=identify(new URL(path,root));
+      if(files.has(dep)&&!urls.has(dep)&&!dep.endsWith('.js')&&!dep.endsWith('.css'))refs.add(dep);
+    }
+    await Promise.all([...refs].map(media));
+    return html.replace(attr,(match,kind,path)=>{
+      const url=urls.get(identify(new URL(path,root)));
+      return url?kind+'="'+url+'"':match;
+    });
+  }
+  let html;
+  try{
+    const code=[...files].filter(n=>n.endsWith('.js'));
+    const [page]=await Promise.all([
+      markup(identify(new URL(location.href))),
+      ...code.map(async n=>scripts.set(n,await text(n))),
+      ...[...files].filter(n=>n.endsWith('.css')).map(styles),
+      ...[...files].filter(n=>n.startsWith('assets/clouds/')).map(media)
+    ]);
+    for(const name of code)compile(name);
+    scripts.clear();
+    html=page.replace(/\b(src|href)="(\/[^"]+)"/g,(match,kind,path)=>{
+      const url=urls.get(identify(new URL(path,root)));
+      return url?kind+'="'+url+'"':match;
+    });
+  }catch(e){dispose();throw e}
+  document.open();
+  window.__previewSession=true;
+  window.__previewModules=Object.freeze(modules);
+  const lock=()=>{
+    if(!key)return;
+    dispose();
+    document.documentElement.replaceChildren();
+    location.reload();
+  };
+  document.addEventListener('click',e=>{
+    if(e.target.closest?.('[data-preview-logout]')){e.preventDefault();lock()}
+  },true);
+  addEventListener('pagehide',e=>{
+    dispose();
+    if(e.persisted)document.documentElement.replaceChildren();
+  });
+  addEventListener('pageshow',e=>{if(e.persisted||!key)location.reload()});
+  document.addEventListener('visibilitychange',()=>{if(Date.now()>=expires)lock()});
+  setTimeout(lock,Math.max(0,expires-Date.now()));
+
+  // Image.decode() loads both cloud atlases directly via new Image().src.
+  const image=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
+  Object.defineProperty(HTMLImageElement.prototype,'src',{...image,set(value){
+    const path=typeof value==='string'&&value.startsWith(root.pathname)
+      ?urls.get(identify(new URL(value,root))):undefined;
+    image.set.call(this,path||value);
+  }});
+  window.fetch=async (input,init)=>{
+    const request=new Request(input,init);
+    const name=identify(new URL(request.url));
+    if(request.method!=='GET'||(!pages.has(name)&&!files.has(name)))return nativeFetch(request);
+    const body=pages.has(name)?await markup(name,request.signal):await read(name,request.signal);
+    return new Response(body,{headers:{'Content-Type':type(name),'Cache-Control':'private, no-store'}});
+  };
+  document.write(html);
+  document.close();
+}
+
+(()=>{
+const config={"base":"/review-82bd8f47e9714ae0/","version":"4d8d2de811ca6236bc2f","salt":"y5F4fu4Y5An4rGhPklE0E6fLCek=","rounds":600000,"check":"WmfpZGtyxXH/5nf+K+jaqAHB4HOoT7C6dmYcKEZEjczsSZ55XfI2Y70Jysc=","pages":["index.html","tolbachik/index.html","home-volcanoes/index.html","mutnovsky/index.html","krenitsyn/index.html","kizimen/index.html","team/index.html"],"files":["_astro/Base.DJOYDJYR.css","_astro/Base.astro_astro_type_script_index_0_lang.CE7Glig3.js","_astro/ClientRouter.astro_astro_type_script_index_0_lang.onbCoSwb.js","_astro/VolcanoStage.DBjUIY-U.js","_astro/client.ChiJXsfH.js","_astro/client.G4Vu_VDf.js","_astro/cormorant-garamond-cyrillic-500-normal.CyAY5ZLS.woff2","_astro/cormorant-garamond-cyrillic-500-normal.DkJXBcIH.woff","_astro/cormorant-garamond-cyrillic-ext-500-normal.Yta7XZ9C.woff2","_astro/cormorant-garamond-cyrillic-ext-500-normal.lsPpqi9g.woff","_astro/cormorant-garamond-latin-500-normal.BsRWmXhO.woff2","_astro/cormorant-garamond-latin-500-normal.zIXX3Q-H.woff","_astro/cormorant-garamond-latin-ext-500-normal.CH1kM7og.woff2","_astro/cormorant-garamond-latin-ext-500-normal.DYeaGGzO.woff","_astro/cormorant-garamond-vietnamese-500-normal.BZGLGj12.woff2","_astro/cormorant-garamond-vietnamese-500-normal.DqXqCC0q.woff","_astro/manrope-cyrillic-wght-normal.DfGDO6bq.woff2","_astro/manrope-greek-wght-normal.DYTlBpHj.woff2","_astro/manrope-latin-ext-wght-normal.C-cYlMBm.woff2","_astro/manrope-latin-wght-normal.B6Sd7_ZV.woff2","_astro/manrope-vietnamese-wght-normal.CYN2vEce.woff2","_astro/page.D8DGXkYy.js","_astro/prefetch.DXCt61Ls.js","assets/clouds/air.webp","assets/clouds/cumulus.webp","assets/models/ec145-ra01884.glb","assets/terrain/01-klyuchevskaya-group/collision-grid.json","assets/terrain/01-klyuchevskaya-group/detail-core-desktop.webp","assets/terrain/01-klyuchevskaya-group/detail-core-mobile.webp","assets/terrain/01-klyuchevskaya-group/height-core-desktop.png","assets/terrain/01-klyuchevskaya-group/height-core-mobile.png","assets/terrain/01-klyuchevskaya-group/height-outer.png","assets/terrain/01-klyuchevskaya-group/normal-core-desktop.webp","assets/terrain/01-klyuchevskaya-group/normal-core-mobile.webp","assets/terrain/01-klyuchevskaya-group/normal-outer.webp","assets/terrain/01-klyuchevskaya-group/poster.webp","assets/terrain/02-tolbachik/collision-grid.json","assets/terrain/02-tolbachik/detail-core-desktop.webp","assets/terrain/02-tolbachik/detail-core-mobile.webp","assets/terrain/02-tolbachik/height-core-desktop.png","assets/terrain/02-tolbachik/height-core-mobile.png","assets/terrain/02-tolbachik/height-outer.png","assets/terrain/02-tolbachik/normal-core-desktop.webp","assets/terrain/02-tolbachik/normal-core-mobile.webp","assets/terrain/02-tolbachik/normal-outer.webp","assets/terrain/02-tolbachik/poster.webp","assets/terrain/03-home-volcanoes/collision-grid.json","assets/terrain/03-home-volcanoes/detail-core-desktop.webp","assets/terrain/03-home-volcanoes/detail-core-mobile.webp","assets/terrain/03-home-volcanoes/height-core-desktop.png","assets/terrain/03-home-volcanoes/height-core-mobile.png","assets/terrain/03-home-volcanoes/height-outer.png","assets/terrain/03-home-volcanoes/normal-core-desktop.webp","assets/terrain/03-home-volcanoes/normal-core-mobile.webp","assets/terrain/03-home-volcanoes/normal-outer.webp","assets/terrain/03-home-volcanoes/poster.webp","assets/terrain/04-mutnovsky/collision-grid.json","assets/terrain/04-mutnovsky/detail-core-desktop.webp","assets/terrain/04-mutnovsky/detail-core-mobile.webp","assets/terrain/04-mutnovsky/height-core-desktop.png","assets/terrain/04-mutnovsky/height-core-mobile.png","assets/terrain/04-mutnovsky/height-outer.png","assets/terrain/04-mutnovsky/normal-core-desktop.webp","assets/terrain/04-mutnovsky/normal-core-mobile.webp","assets/terrain/04-mutnovsky/normal-outer.webp","assets/terrain/04-mutnovsky/poster.webp","assets/terrain/05-krenitsyn-onekotan/collision-grid.json","assets/terrain/05-krenitsyn-onekotan/detail-core-desktop.webp","assets/terrain/05-krenitsyn-onekotan/detail-core-mobile.webp","assets/terrain/05-krenitsyn-onekotan/height-core-desktop.png","assets/terrain/05-krenitsyn-onekotan/height-core-mobile.png","assets/terrain/05-krenitsyn-onekotan/height-outer.png","assets/terrain/05-krenitsyn-onekotan/lake-mask.png","assets/terrain/05-krenitsyn-onekotan/normal-core-desktop.webp","assets/terrain/05-krenitsyn-onekotan/normal-core-mobile.webp","assets/terrain/05-krenitsyn-onekotan/normal-outer.webp","assets/terrain/05-krenitsyn-onekotan/poster.webp","assets/terrain/06-kizimen/collision-grid.json","assets/terrain/06-kizimen/detail-core-desktop.webp","assets/terrain/06-kizimen/detail-core-mobile.webp","assets/terrain/06-kizimen/height-core-desktop.png","assets/terrain/06-kizimen/height-core-mobile.png","assets/terrain/06-kizimen/height-outer.png","assets/terrain/06-kizimen/normal-core-desktop.webp","assets/terrain/06-kizimen/normal-core-mobile.webp","assets/terrain/06-kizimen/normal-outer.webp","assets/terrain/06-kizimen/poster.webp","assets/volcanoes/01-klyuchevskaya-group/hero-desktop.avif","assets/volcanoes/01-klyuchevskaya-group/hero-desktop.webp","assets/volcanoes/01-klyuchevskaya-group/hero-mobile.avif","assets/volcanoes/01-klyuchevskaya-group/hero-mobile.webp","assets/volcanoes/02-tolbachik/hero-desktop.avif","assets/volcanoes/02-tolbachik/hero-desktop.webp","assets/volcanoes/02-tolbachik/hero-mobile.avif","assets/volcanoes/02-tolbachik/hero-mobile.webp","assets/volcanoes/03-home-volcanoes/hero-desktop.avif","assets/volcanoes/03-home-volcanoes/hero-desktop.webp","assets/volcanoes/03-home-volcanoes/hero-mobile.avif","assets/volcanoes/03-home-volcanoes/hero-mobile.webp","assets/volcanoes/04-mutnovsky/hero-desktop.avif","assets/volcanoes/04-mutnovsky/hero-desktop.webp","assets/volcanoes/04-mutnovsky/hero-mobile.avif","assets/volcanoes/04-mutnovsky/hero-mobile.webp","assets/volcanoes/05-krenitsyn-onekotan/hero-desktop.avif","assets/volcanoes/05-krenitsyn-onekotan/hero-desktop.webp","assets/volcanoes/05-krenitsyn-onekotan/hero-mobile.avif","assets/volcanoes/05-krenitsyn-onekotan/hero-mobile.webp","assets/volcanoes/06-kizimen/hero-desktop.avif","assets/volcanoes/06-kizimen/hero-desktop.webp","assets/volcanoes/06-kizimen/hero-mobile.avif","assets/volcanoes/06-kizimen/hero-mobile.webp","licenses/cormorant-garamond.txt","licenses/manrope.txt","mark.svg"]};
 const form=document.querySelector('#unlock'),password=document.querySelector('#password'),error=document.querySelector('#unlock-error'),button=form.querySelector('button');
 const bytes=s=>Uint8Array.from(atob(s),x=>x.charCodeAt(0));
 const encode=s=>new TextEncoder().encode(s);
+const direct=new URL(location.href).searchParams.get('mobile')==='1'||
+  /iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const deadline=(p,ms)=>new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>reject(Error('timeout')),ms);
+  p.then(resolve,reject).finally(()=>clearTimeout(timer));
+});
+async function enterWithWorker(key){
+  const sw=navigator.serviceWorker;
+  const reg=await deadline(sw.register(config.base+'preview-sw.js',{scope:config.base,updateViaCache:'none'}),5500);
+  const w=reg.installing||reg.waiting||reg.active;
+  sw.startMessages?.();
+  const end=performance.now()+3200;
+  while(w?.state!=='activated'||!sw.controller){
+    if(w?.state==='redundant'||performance.now()>end)throw Error('inactive');
+    await new Promise(resolve=>setTimeout(resolve,60));
+  }
+  if(sw.controller!==w||new URL(w.scriptURL).pathname!==config.base+'preview-sw.js')throw Error('control');
+  const c=new MessageChannel();
+  try{
+    const reply=await deadline(new Promise((resolve,reject)=>{
+      c.port1.onmessage=e=>resolve(e.data);
+      c.port1.onmessageerror=()=>reject(Error('clone'));
+      c.port1.start();
+      w.postMessage({type:'unlock',key},[c.port2]);
+    }),2400);
+    if(!reply?.ok)throw Error('stale');
+  }finally{c.port1.close()}
+}
 form.onsubmit=async e=>{
   e.preventDefault();if(button.disabled)return;
   button.disabled=true;button.textContent='Проверяем…';error.textContent='';
   try{
-    if(!crypto.subtle||!navigator.serviceWorker||!window.DecompressionStream)throw Error('Для просмотра откройте ссылку в актуальном Chrome, Edge, Safari или Firefox.');
+    if(!crypto.subtle||!window.DecompressionStream)throw Error('Для просмотра откройте ссылку в актуальном Chrome, Edge, Safari или Firefox.');
     const material=await crypto.subtle.importKey('raw',encode(password.value.trim()),'PBKDF2',false,['deriveKey']);
     const key=await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt:bytes(config.salt),iterations:config.rounds},material,{name:'AES-GCM',length:256},false,['decrypt']);
     const check=bytes(config.check);
     try{await crypto.subtle.decrypt({name:'AES-GCM',iv:check.slice(0,12),additionalData:encode('unlock')},key,check.slice(12))}
     catch{password.select();throw Error('Неверный пароль. Проверьте раскладку и попробуйте ещё раз.')}
     password.value='';button.textContent='Открываем…';
-    const sw=navigator.serviceWorker;
-    const reg=await sw.register(config.base+'preview-sw.js',{scope:config.base,updateViaCache:'none'});
-    const worker=reg.installing||reg.waiting||reg.active;
-    if(worker.state!=='activated') await new Promise((ok,fail)=>{
-      const timer=setTimeout(()=>fail(Error('Нет ответа от браузера. Обновите страницу.')),20000);
-      worker.addEventListener('statechange',()=>{if(worker.state==='activated'){clearTimeout(timer);ok()}});
-    });
-    const answer=await new Promise((ok,fail)=>{
-      const channel=new MessageChannel(),timer=setTimeout(()=>fail(Error('Истекло время ожидания. Обновите страницу.')),12000);
-      channel.port1.onmessage=e=>{clearTimeout(timer);ok(e.data)};
-      worker.postMessage({type:'unlock',key},[channel.port2]);
-    });
-    if(!answer.ok)throw Error('Версия обновилась. Перезагрузите страницу.');
-    location.reload();
-  }catch(e){error.textContent=e.name==='Error'?e.message:'Не удалось открыть стенд. Проверьте сеть и разрешите данные сайтов.';button.disabled=false;button.textContent='Открыть стенд'}
+    // iOS uses local, per-tab decryption. Keep the same path available on
+    // browsers that block workers or drop the CryptoKey transfer or reply.
+    if(!direct&&navigator.serviceWorker){
+      try{await enterWithWorker(key);location.reload();return}catch{}
+    }
+    button.textContent='Загружаем сайт…';
+    await openPortable(config,key);
+  }catch(e){error.textContent=/^(Неверный пароль|Для просмотра)/.test(e.message)?e.message:'Не удалось загрузить сайт. Обновите страницу и повторите вход.';button.disabled=false;button.textContent='Открыть стенд'}
 };
+})();
 </script></body></html>
